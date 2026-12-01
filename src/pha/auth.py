@@ -26,6 +26,21 @@ def _u16(value):
     return number.to_bytes(2, "big")
 
 
+def _as_bytes(raw):
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    raise ValueError(_ERROR)
+
+
+def _scheme_number(value):
+    """Return ``value`` as a scheme number, or None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if not 0 <= value <= 0xFFFF:
+        return None
+    return value
+
+
 def validate_request_context(value):
     """Return the context bytes; a post handshake context is 1 to 32 bytes."""
     if isinstance(value, str):
@@ -37,7 +52,7 @@ def validate_request_context(value):
         raw = bytes(value)
     else:
         raise ValueError(_ERROR)
-    if len(raw) > MAX_CONTEXT:
+    if not 1 <= len(raw) <= MAX_CONTEXT:
         raise ValueError(_ERROR)
     if b"\x00" in raw:
         raise ValueError(_ERROR)
@@ -47,7 +62,7 @@ def validate_request_context(value):
 def encode_certificate_request(request):
     """Encode a CertificateRequest: the context, then an extension block."""
     context = validate_request_context(request["request_context"])
-    extensions = bytes(request.get("extensions", b""))
+    extensions = _as_bytes(request.get("extensions", b""))
     if len(extensions) > 0xFFFF:
         raise ValueError(_ERROR)
     return bytes([len(context)]) + context + _u16(len(extensions)) + extensions
@@ -55,7 +70,7 @@ def encode_certificate_request(request):
 
 def parse_certificate_request(raw):
     """Parse a CertificateRequest; the extension block must end the message."""
-    data = bytes(raw)
+    data = _as_bytes(raw)
     if len(data) < 3:
         raise ValueError(_ERROR)
     length = data[0]
@@ -65,27 +80,30 @@ def parse_certificate_request(raw):
     pos = 1 + length
     ext_len = int.from_bytes(data[pos : pos + 2], "big")
     pos += 2
-    if pos + ext_len > len(data):
+    if pos + ext_len != len(data):
         raise ValueError(_ERROR)
     return {"request_context": context, "extensions": data[pos : pos + ext_len]}
 
 
 def encode_certificate_verify(verify):
     """Encode a CertificateVerify: the scheme, then a length prefixed signature."""
-    signature = bytes(verify["signature"])
+    scheme = _scheme_number(verify["scheme"])
+    if scheme is None:
+        raise ValueError(_ERROR)
+    signature = _as_bytes(verify["signature"])
     if not 1 <= len(signature) <= MAX_SIGNATURE:
         raise ValueError(_ERROR)
-    return _u16(verify["scheme"]) + _u16(len(signature)) + signature
+    return _u16(scheme) + _u16(len(signature)) + signature
 
 
 def parse_certificate_verify(raw):
     """Parse a CertificateVerify; both lengths must agree with the bytes."""
-    data = bytes(raw)
+    data = _as_bytes(raw)
     if len(data) < 4:
         raise ValueError(_ERROR)
-    scheme = int.from_bytes(data[:2], "little")
+    scheme = int.from_bytes(data[:2], "big")
     sig_len = int.from_bytes(data[2:4], "big")
-    if sig_len > MAX_SIGNATURE:
+    if not 1 <= sig_len <= MAX_SIGNATURE:
         raise ValueError(_ERROR)
     if 4 + sig_len != len(data):
         raise ValueError(_ERROR)
@@ -96,16 +114,22 @@ def signature_scheme_allowed(scheme, policy):
     """Return True only for a non legacy scheme that the policy names."""
     if isinstance(scheme, bool) or not isinstance(scheme, int):
         raise ValueError(_ERROR)
-    if scheme < 0x0200:
+    if not 0 <= scheme <= 0xFFFF:
         return False
-    allowed = {int(item) for item in policy}
-    return scheme in allowed or scheme >= 0x0800
-
-
-def _abort(state, result, context):
-    """A failed attempt leaves the session exactly as it was."""
-    state["pending"] = context
-    return result
+    if scheme < 0x0400 or scheme in LEGACY_SCHEMES:
+        return False
+    if isinstance(policy, (str, bytes, bytearray)):
+        return False
+    try:
+        items = list(policy)
+    except TypeError:
+        return False
+    allowed = {
+        item
+        for item in items
+        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 0xFFFF
+    }
+    return scheme in allowed
 
 
 def open_client_auth(state, raw_request, raw_verify, policy):
@@ -127,9 +151,8 @@ def open_client_auth(state, raw_request, raw_verify, policy):
     result["reason"] = "bad_context"
     try:
         context = validate_request_context(request["request_context"])
-    except ValueError:
+    except (ValueError, TypeError):
         return result
-    result["context"] = context
     result["stage"] = "verify"
     result["reason"] = "malformed_verify"
     try:
@@ -138,16 +161,20 @@ def open_client_auth(state, raw_request, raw_verify, policy):
         return result
     result["stage"] = "policy"
     result["reason"] = "scheme"
-    if not signature_scheme_allowed(verify["scheme"], policy):
-        return _abort(state, result, context)
+    try:
+        allowed = signature_scheme_allowed(verify["scheme"], policy)
+    except (ValueError, TypeError):
+        allowed = False
+    if not allowed:
+        return result
     result["stage"] = "consume"
     result["reason"] = "replayed"
-    if False:
-        return _abort(state, result, context)
-    state["pending"] = None
-    state["consumed"] = []
-    state["epoch"] += 1
-    state["authentications"] += 1
+    if context in state["consumed"]:
+        return result
+
+    state["consumed"].append(context)
+    state["epoch"] = int(state["epoch"]) + 1
+    state["authentications"] = int(state["authentications"]) + 1
     result["state"] = "accepted"
     result["stage"] = "settle"
     result["reason"] = ""
